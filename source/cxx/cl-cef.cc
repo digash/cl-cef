@@ -950,7 +950,23 @@ void FocusView(const std::shared_ptr<ViewRecord>& record) {
 
 class QueryHandler : public CefMessageRouterBrowserSide::Handler {
  public:
+  enum class Focus { Document, Control, RichEditor };
+
   explicit QueryHandler(int view_id) : view_id_(view_id) {}
+
+  Focus FocusedTarget(CefRefPtr<CefBrowser> browser) const {
+    auto frame = focused_frames_.empty() ? nullptr : browser->GetFocusedFrame();
+    if (frame) {
+      auto entry = focused_frames_.find(frame->GetIdentifier().ToString());
+      if (entry != focused_frames_.end())
+        return entry->second;
+    }
+    return Focus::Document;
+  }
+
+  void ForgetFocus(CefRefPtr<CefFrame> frame) {
+    focused_frames_.erase(frame->GetIdentifier().ToString());
+  }
 
   bool OnQuery(CefRefPtr<CefBrowser> browser,
                CefRefPtr<CefFrame> frame,
@@ -958,11 +974,10 @@ class QueryHandler : public CefMessageRouterBrowserSide::Handler {
                const CefString& request,
                bool persistent,
                CefRefPtr<Callback> callback) override {
-    (void)frame;
     (void)query_id;
     (void)persistent;
     (void)browser;
-    Handle(request.ToString());
+    Handle(frame, request.ToString());
     if (callback)
       callback->Success("");
     return true;
@@ -989,12 +1004,21 @@ class QueryHandler : public CefMessageRouterBrowserSide::Handler {
     return dict->GetString(key).ToString();
   }
 
-  void Handle(const std::string& request) {
+  void Handle(CefRefPtr<CefFrame> frame, const std::string& request) {
     CefRefPtr<CefValue> root = CefParseJSON(request, JSON_PARSER_RFC);
     if (!root || root->GetType() != VTYPE_DICTIONARY)
       return;
     CefRefPtr<CefDictionaryValue> dict = root->GetDictionary();
     std::string kind = dict->GetString("kind").ToString();
+    if (kind == "input-focus" && frame) {
+      if (Flag(dict, "editable"))
+        focused_frames_[frame->GetIdentifier().ToString()] = Focus::RichEditor;
+      else if (Flag(dict, "control"))
+        focused_frames_[frame->GetIdentifier().ToString()] = Focus::Control;
+      else
+        ForgetFocus(frame);
+      return;
+    }
     std::string mods =
         std::string(",\"shift\":") + (Flag(dict, "shift") ? "true" : "false") +
         ",\"control\":" + (Flag(dict, "control") ? "true" : "false") +
@@ -1034,6 +1058,7 @@ class QueryHandler : public CefMessageRouterBrowserSide::Handler {
   }
 
   int view_id_;
+  std::unordered_map<std::string, Focus> focused_frames_;
 };
 
 std::string HostOf(const std::string& url) {
@@ -1976,6 +2001,7 @@ std::string OriginWithoutSlash(const CefString& origin) {
 }
 
 class Client : public CefClient,
+               public CefFrameHandler,
                public CefLifeSpanHandler,
                public CefLoadHandler,
                public CefDisplayHandler,
@@ -1997,6 +2023,7 @@ class Client : public CefClient,
   }
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefFrameHandler> GetFrameHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
@@ -2051,6 +2078,12 @@ class Client : public CefClient,
                                 CefRefPtr<CefFrame> frame,
                                 CefProcessId source_process,
                                 CefRefPtr<CefProcessMessage> message) override {
+    if (source_process == PID_RENDERER && message->GetName() == "cl-cef-unhandled-arrow") {
+      auto view = FindView(view_id_);
+      if (BrowserBelongsToView(view, browser) && frame->IsFocused())
+        cl_cef_view_send_vertical_arrow(view_id_, message->GetArgumentList()->GetBool(0));
+      return true;
+    }
     return router_ && router_->OnProcessMessageReceived(browser, frame, source_process, message);
   }
 
@@ -2207,6 +2240,10 @@ class Client : public CefClient,
     (void)is_loading;
   }
 
+  void OnFrameDestroyed(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame) override {
+    queries_->ForgetFocus(frame);
+  }
+
   void OnLoadStart(CefRefPtr<CefBrowser> browser,
                    CefRefPtr<CefFrame> frame,
                    TransitionType transition_type) override {
@@ -2218,6 +2255,7 @@ class Client : public CefClient,
     if (!view || view->destroying)
       return;
     ApplyScripts(view, frame, true);
+    queries_->ForgetFocus(frame);
     std::string cosmetic = CosmeticFor(frame->GetURL().ToString());
     if (!cosmetic.empty())
       ApplyCss(frame, "cl-cef-adblock", cosmetic);
@@ -2317,7 +2355,6 @@ class Client : public CefClient,
                      const CefKeyEvent& event,
                      CefEventHandle os_event,
                      bool* is_keyboard_shortcut) override {
-    (void)browser;
     (void)os_event;
     (void)is_keyboard_shortcut;
     if (event.type != KEYEVENT_RAWKEYDOWN && event.type != KEYEVENT_KEYUP)
@@ -2326,10 +2363,14 @@ class Client : public CefClient,
     std::string character;
     if (event.character >= 32 && event.character < 127)
       character.assign(1, static_cast<char>(event.character));
+    const auto focus = queries_->FocusedTarget(browser);
     int consumed = Emit(
         view_id_,
         std::string("{\"event\":\"before-input-event\",\"type\":") + JsonString(type) +
             ",\"windowsKeyCode\":" + std::to_string(event.windows_key_code) +
+            ",\"focusOnEditableField\":" + (event.focus_on_editable_field ? "true" : "false") +
+            ",\"focusOnRichEditor\":" + (focus == QueryHandler::Focus::RichEditor ? "true" : "false") +
+            ",\"focusOnControl\":" + (focus != QueryHandler::Focus::Document ? "true" : "false") +
             ",\"modifiers\":" + std::to_string(event.modifiers) +
             ",\"character\":" + JsonString(character) +
             ",\"shift\":" + ((event.modifiers & EVENTFLAG_SHIFT_DOWN) ? "true" : "false") +
@@ -4797,6 +4838,49 @@ void cl_cef_view_execute_javascript(int id, const char* code) {
       if (browser && browser->GetMainFrame())
         browser->GetMainFrame()->ExecuteJavaScript(script, "", 0);
     });
+  });
+}
+
+void cl_cef_view_execute_focused_javascript(int id, const char* code) {
+  auto record = FindView(id);
+  std::string script = code ? code : "";
+  CallUI([record, script]() {
+    if (record && record->browser) {
+      auto frame = record->browser->GetFocusedFrame();
+      if (frame)
+        frame->ExecuteJavaScript(script, frame->GetURL(), 0);
+    }
+  });
+}
+
+void cl_cef_view_send_vertical_arrow(int id, int down) {
+  auto record = FindView(id);
+  CallUI([record, down]() {
+    if (!record || !record->browser)
+      return;
+    auto host = record->browser->GetHost();
+    auto params = CefDictionaryValue::Create();
+    const char* key = down ? "ArrowDown" : "ArrowUp";
+    params->SetString("key", key);
+    params->SetString("code", key);
+    params->SetInt("windowsVirtualKeyCode", down ? 40 : 38);
+    for (const char* type : {"rawKeyDown", "keyUp"}) {
+      params->SetString("type", type);
+      host->ExecuteDevToolsMethod(++record->devtools_message_id, "Input.dispatchKeyEvent", params);
+    }
+  });
+}
+
+void cl_cef_view_edit_or_arrow(int id, const char* script, int down) {
+  auto view = FindView(id);
+  CallUI([view, code = std::string(script), down]() {
+    auto frame = view && view->browser ? view->browser->GetFocusedFrame() : nullptr;
+    if (!frame)
+      return;
+    auto message = CefProcessMessage::Create("cl-cef-edit-or-arrow");
+    message->GetArgumentList()->SetString(0, code);
+    message->GetArgumentList()->SetBool(1, down != 0);
+    frame->SendProcessMessage(PID_RENDERER, message);
   });
 }
 

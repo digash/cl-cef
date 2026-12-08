@@ -366,6 +366,19 @@
   (code :string)
   (success :pointer))
 
+(defcef "cl_cef_view_execute_focused_javascript" :void
+  (id :int)
+  (code :string))
+
+(defcef "cl_cef_view_send_vertical_arrow" :void
+  (id :int)
+  (down :int))
+
+(defcef "cl_cef_view_edit_or_arrow" :void
+  (id :int)
+  (script :string)
+  (down :int))
+
 (defcef "cl_cef_view_insert_css" :pointer
   (id :int)
   (css :string))

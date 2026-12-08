@@ -113,6 +113,18 @@
   (cl-cef-view-execute-javascript (id web-contents) code))
 
 (export-always 'execute-javascript-synchronous)
+(export-always 'execute-focused-javascript)
+(defmethod execute-focused-javascript ((web-contents web-contents) code)
+  "Queue CODE in the focused frame without waiting; safe on the CEF UI thread."
+  (cl-cef-view-execute-focused-javascript (id web-contents) code))
+
+(export-always 'send-vertical-arrow)
+(defmethod send-vertical-arrow ((web-contents web-contents) down-p &optional script)
+  "Deliver Down or Up to the focused page, if SCRIPT is absent or evaluates to false."
+  (if script
+      (cl-cef-view-edit-or-arrow (id web-contents) script (flag down-p))
+      (cl-cef-view-send-vertical-arrow (id web-contents) (flag down-p))))
+
 (defmethod execute-javascript-synchronous ((web-contents web-contents) code &key user-gesture)
   "Evaluate CODE and return the JSON value decoded into Lisp.
 Must be called off the CEF UI thread. USER-GESTURE is ignored."

@@ -208,6 +208,9 @@ void cl_cef_view_insert_text(int id, const char* text);
 
 /* Fire-and-forget execution in the page. */
 void cl_cef_view_execute_javascript(int id, const char* code);
+void cl_cef_view_execute_focused_javascript(int id, const char* code);
+void cl_cef_view_send_vertical_arrow(int id, int down);
+void cl_cef_view_edit_or_arrow(int id, const char* script, int down);
 
 /*
  * Evaluate CODE and return a malloc'd JSON encoding of the result.

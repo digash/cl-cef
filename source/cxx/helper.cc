@@ -12,6 +12,7 @@
 
 #include "include/cef_app.h"
 #include "include/cef_render_process_handler.h"
+#include "include/cef_v8.h"
 #include "include/wrapper/cef_message_router.h"
 
 #include <cstdio>
@@ -38,6 +39,40 @@ const char kInputScript[] = R"JS(
       onFailure: function () {}
     });
   }
+  let lastFocus;
+  /** Report transitions only, so caret movement sends no additional messages. */
+  function reportFocus(control, editable) {
+    if (control === lastFocus?.control && editable === lastFocus?.editable) return;
+    lastFocus = {kind: "input-focus", control, editable};
+    send(lastFocus);
+  }
+  const editingAttributes = new MutationObserver(trackFocus);
+  /** Follow focus inside each open shadow root and watch inherited editability. */
+  function trackFocus() {
+    let element = document.activeElement;
+    while (element?.shadowRoot) {
+      const root = element.shadowRoot;
+      root.addEventListener("focus", trackFocus, true);
+      root.addEventListener("blur", trackFocus, true);
+      if (!root.activeElement) break;
+      element = root.activeElement;
+    }
+    editingAttributes.disconnect();
+    for (let node = element; node; node = node.parentElement) {
+      editingAttributes.observe(node, {attributes: true, attributeFilter: ["contenteditable"]});
+    }
+    reportFocus(!!element?.matches(":focus"), !!element?.isContentEditable);
+  }
+  /** Clear the frame's report when its document leaves the page. */
+  function clearFocus() {
+    editingAttributes.disconnect();
+    reportFocus(false, false);
+  }
+  window.addEventListener("focus", trackFocus, true);
+  window.addEventListener("blur", trackFocus, true);
+  window.addEventListener("pageshow", trackFocus);
+  window.addEventListener("pagehide", clearFocus);
+  trackFocus();
   document.addEventListener("mousedown", function (event) {
     send({
       kind: "button",
@@ -103,6 +138,20 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
                                 CefRefPtr<CefFrame> frame,
                                 CefProcessId source_process,
                                 CefRefPtr<CefProcessMessage> message) override {
+    if (source_process == PID_BROWSER && message->GetName() == "cl-cef-edit-or-arrow") {
+      auto context = frame->GetV8Context();
+      auto args = message->GetArgumentList();
+      CefRefPtr<CefV8Value> result;
+      CefRefPtr<CefV8Exception> error;
+      if (context && frame->IsFocused() &&
+          context->Eval(args->GetString(0), frame->GetURL(), 0, result, error) &&
+          result && result->IsBool() && !result->GetBoolValue()) {
+        auto reply = CefProcessMessage::Create("cl-cef-unhandled-arrow");
+        reply->GetArgumentList()->SetBool(0, args->GetBool(1));
+        frame->SendProcessMessage(PID_BROWSER, reply);
+      }
+      return true;
+    }
     return router_ && router_->OnProcessMessageReceived(browser, frame, source_process, message);
   }
 
