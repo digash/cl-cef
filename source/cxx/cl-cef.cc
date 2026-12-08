@@ -332,7 +332,7 @@ struct ViewRecord {
   bool bar = false;
   // Status, message, and prompt documents are about:blank. The page context
   // remembers a zoom for that URL, and every about:blank view inherits it.
-  // Each of those views has its own context. An in-memory profile is another
+  // Those views share one context of their own. An in-memory profile is another
   // name for the page profile's theme service, and the window observer is
   // added to that service again.
   bool isolated = false;
@@ -412,6 +412,7 @@ std::atomic<cl_cef_scheme_callback> g_scheme_cb{nullptr};
 // not inherit those factories, so a panel view would fail every lisp: fetch.
 std::vector<std::string> g_scheme_names;
 std::string g_root_cache_path;
+CefRefPtr<CefRequestContext> g_panel_context;
 std::atomic<bool> g_initialized{false};
 std::atomic<cef_color_t> g_background_color{0};
 std::atomic<bool> g_quitting{false};
@@ -597,10 +598,6 @@ void DropView(const std::shared_ptr<ViewRecord>& record) {
   record->devtools_observer = nullptr;
   record->widget = nullptr;
   record->context = nullptr;
-  if (record->isolated && !g_root_cache_path.empty()) {
-    std::error_code error;
-    std::filesystem::remove_all(g_root_cache_path + "/view-" + std::to_string(record->id), error);
-  }
 }
 
 std::shared_ptr<WindowRecord> FindWindow(int id) {
@@ -1611,6 +1608,7 @@ void MaybeFinishShutdown() {
                   return;
                 if (BrowsersOpen() || ViewsAwaitingBrowser())
                   return;
+                g_panel_context = nullptr;
                 CefQuitMessageLoop();
               }));
 }
@@ -4217,6 +4215,41 @@ void ViewContextHandler::Finish() {
   }
 }
 
+std::vector<CefRefPtr<ViewContextHandler>> g_panel_waiters;
+
+class PanelContextHandler : public CefRequestContextHandler {
+ public:
+  void OnRequestContextInitialized(CefRefPtr<CefRequestContext> context) override {
+    g_panel_context = context;
+    std::vector<CefRefPtr<ViewContextHandler>> waiters;
+    waiters.swap(g_panel_waiters);
+    for (const auto& waiter : waiters)
+      waiter->OnRequestContextInitialized(context);
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(PanelContextHandler);
+};
+
+void WaitForPanelContext(CefRefPtr<ViewContextHandler> handler) {
+  if (g_panel_context) {
+    handler->OnRequestContextInitialized(g_panel_context);
+    return;
+  }
+  g_panel_waiters.push_back(handler);
+  if (g_panel_waiters.size() > 1)
+    return;
+  CefRequestContextSettings settings;
+  if (!g_root_cache_path.empty())
+    CefString(&settings.cache_path) = g_root_cache_path + "/panels";
+  if (!CefRequestContext::CreateContext(settings, new PanelContextHandler())) {
+    std::vector<CefRefPtr<ViewContextHandler>> waiters;
+    waiters.swap(g_panel_waiters);
+    for (const auto& waiter : waiters)
+      waiter->Fail();
+  }
+}
+
 void ViewContextHandler::OnRequestContextInitialized(CefRefPtr<CefRequestContext> context) {
   if (!record_->destroying && context) {
     record_->context = context;
@@ -4254,13 +4287,7 @@ int cl_cef_view_create(const char* url, int alloy, int isolated, unsigned int ba
     auto done = std::make_shared<std::promise<void>>();
     auto ready = done->get_future();
     CefPostTask(TID_UI, new ClosureTask([record, initial, style, done]() {
-                  CefRequestContextSettings settings;
-                  if (!g_root_cache_path.empty())
-                    CefString(&settings.cache_path) =
-                        g_root_cache_path + "/view-" + std::to_string(record->id);
-                  auto handler = new ViewContextHandler(record, initial, style, done);
-                  if (!CefRequestContext::CreateContext(settings, handler))
-                    handler->Fail();
+                  WaitForPanelContext(new ViewContextHandler(record, initial, style, done));
                 }));
     ready.wait_for(std::chrono::seconds(30));
   } else {
