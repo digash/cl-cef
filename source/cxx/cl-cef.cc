@@ -309,6 +309,7 @@ struct PublishedHosts {
 };
 
 struct ViewRecord {
+  std::string opener_instance;
   int id = 0;
   CefRefPtr<CefBrowserView> widget;
   CefRefPtr<CefBrowser> browser;
@@ -2000,6 +2001,14 @@ std::string OriginWithoutSlash(const CefString& origin) {
   return text;
 }
 
+void UpdatePopupWindowTitle(const std::shared_ptr<ViewRecord>& popup) {
+  if (!popup->browser || popup->destroying)
+    return;
+  auto view = CefBrowserView::GetForBrowser(popup->browser);
+  if (auto window = view ? view->GetWindow() : nullptr)
+    window->SetTitle(popup->title.empty() || popup->title == "about:blank" ? "Popup" : popup->title);
+}
+
 class Client : public CefClient,
                public CefFrameHandler,
                public CefLifeSpanHandler,
@@ -2014,8 +2023,9 @@ class Client : public CefClient,
                public CefFocusHandler,
                public CefPermissionHandler {
  public:
-  explicit Client(int view_id)
+  explicit Client(int view_id, std::shared_ptr<ViewRecord> popup = nullptr)
       : view_id_(view_id),
+        popup_(std::move(popup)),
         router_(CefMessageRouterBrowserSide::Create(CefMessageRouterConfig())),
         queries_(new QueryHandler(view_id)) {
     if (router_)
@@ -2106,6 +2116,10 @@ class Client : public CefClient,
     if (!browser)
       return;
     TrackBrowser(browser);
+    if (popup_) {
+      std::lock_guard<std::mutex> lock(g_mu);
+      g_views[view_id_] = popup_;
+    }
     auto view = FindView(view_id_);
     if (!BrowserBelongsToView(view, browser))
       return;
@@ -2157,6 +2171,8 @@ class Client : public CefClient,
     // never returns.
     for (const auto& fn : pending)
       CefPostTask(TID_UI, new ClosureTask([fn, browser]() { fn(browser); }));
+    if (popup_)
+      CefPostTask(TID_UI, new ClosureTask([popup = popup_]() { UpdatePopupWindowTitle(popup); }));
   }
 
   bool OnBeforePopup(CefRefPtr<CefBrowser> browser,
@@ -2172,24 +2188,30 @@ class Client : public CefClient,
                      CefBrowserSettings& settings,
                      CefRefPtr<CefDictionaryValue>& extra_info,
                      bool* no_javascript_access) override {
-    (void)browser;
     (void)popup_id;
     (void)frame;
-    // Deciding here would wait on the UI thread. Nyxt cancels the popup below
-    // and opens the URL itself.
-    (void)target_frame_name;
-    (void)target_disposition;
     (void)user_gesture;
     (void)popup_features;
     (void)window_info;
-    (void)client;
     (void)settings;
     (void)extra_info;
     (void)no_javascript_access;
-    int consumed = Emit(view_id_,
-                        "{\"event\":\"window-open\",\"url\":" +
-                            JsonString(target_url.ToString()) + "}");
-    return consumed != 0;
+    const bool separate_window = target_disposition == CEF_WOD_NEW_POPUP ||
+                                 target_disposition == CEF_WOD_NEW_WINDOW;
+    if (Emit(view_id_, "{\"event\":\"window-open\",\"url\":" + JsonString(target_url.ToString()) +
+                       ",\"frameName\":" + JsonString(target_frame_name.ToString()) +
+                       ",\"newWindow\":" + (separate_window ? "true}" : "false}")))
+      return true;
+
+    auto child = std::make_shared<ViewRecord>();
+    child->id = AllocateId();
+    child->opener_instance = WindowInstance(browser);
+    if (auto opener = FindView(view_id_)) {
+      child->images.store(opener->images.load());
+      child->blocked_hosts.store(opener->blocked_hosts.load());
+    }
+    client = new Client(child->id, child);
+    return false;
   }
 
   // Returning false asks CEF to close the top-level window. That removes the
@@ -2227,6 +2249,8 @@ class Client : public CefClient,
       UntrackBrowser(browser);
     }
     Emit(view_id_, "{\"event\":\"closed\"}");
+    if (popup_)
+      DropView(popup_);
     MaybeFinishShutdown();
   }
 
@@ -2320,6 +2344,8 @@ class Client : public CefClient,
     if (!view || view->destroying)
       return;
     view->title = title.ToString();
+    if (popup_)
+      UpdatePopupWindowTitle(popup_);
     Emit(view_id_, "{\"event\":\"page-title-updated\",\"title\":" + JsonString(title.ToString()) + "}");
   }
 
@@ -2402,11 +2428,20 @@ class Client : public CefClient,
                         const CefString& target_url,
                         CefRequestHandler::WindowOpenDisposition target_disposition,
                         bool user_gesture) override {
-    (void)browser;
-    (void)frame;
-    (void)user_gesture;
     const char* disposition = nullptr;
     switch (target_disposition) {
+      case CEF_WOD_NEW_WINDOW: {
+        const auto url = target_url.ToString();
+        if (!user_gesture || !browser->GetHost()->GetRequestContext()->IsSame(
+                                 CefRequestContext::GetGlobalContext()))
+          return false;
+        const bool local_file = url.rfind("file://", 0) == 0 && frame && frame->IsMain() &&
+                                frame->GetURL().ToString().rfind("file://", 0) == 0;
+        if (!HttpUrl(url) && !local_file)
+          return false;
+        return Emit(-1, "{\"event\":\"open-link-window\",\"url\":" + JsonString(url) +
+                        ",\"instance\":" + JsonString(WindowInstance(browser)) + "}") != 0;
+      }
       case CEF_WOD_NEW_BACKGROUND_TAB:
         disposition = "background-tab";
         break;
@@ -2694,6 +2729,17 @@ class Client : public CefClient,
 
  private:
   int view_id_;
+  std::shared_ptr<ViewRecord> popup_;
+
+  std::string WindowInstance(CefRefPtr<CefBrowser> browser) const {
+    if (popup_)
+      return popup_->opener_instance;
+    auto view = CefBrowserView::GetForBrowser(browser);
+    auto window = view ? view->GetWindow() : nullptr;
+    auto record = window ? FindWindow(window->GetID()) : nullptr;
+    return record ? record->instance : "";
+  }
+
   CefRefPtr<CefMessageRouterBrowserSide> router_;
   std::unique_ptr<QueryHandler> queries_;
   IMPLEMENT_REFCOUNTING(Client);
@@ -2899,8 +2945,10 @@ class WindowDelegate : public CefWindowDelegate {
     PaintWindowBackground(window);
     if (auto record = FindWindow(id_))
       ApplyHostIdentity(window, record->instance);
-    if (window)
+    if (window) {
+      window->SetID(id_);
       window->Show();
+    }
     int id = id_;
     CefPostTask(TID_UI, new ClosureTask([id]() {
                   if (auto record = FindWindow(id))
