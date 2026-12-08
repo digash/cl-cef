@@ -13,6 +13,7 @@
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_command_handler.h"
+#include "include/cef_command_line.h"
 #include "include/cef_command_ids.h"
 #include "include/cef_parser.h"
 #include "include/cef_request_context_handler.h"
@@ -1951,6 +1952,14 @@ void BeginShutdown() {
   PostUI([] { CloseTrackedBrowsers(); });
 }
 
+bool SwitchListHas(const char* name, const std::string& item) {
+  std::string list =
+      "," +
+      CefCommandLine::GetGlobalCommandLine()->GetSwitchValue(name).ToString() +
+      ",";
+  return !item.empty() && list.find("," + item + ",") != std::string::npos;
+}
+
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefLoadHandler,
@@ -2361,6 +2370,19 @@ class Client : public CefClient,
     auto record = FindView(view_id_);
     if (record && record->devtools_observer)
       record->devtools_observer->CancelAll();
+  }
+
+  void OnProtocolExecution(CefRefPtr<CefBrowser> browser,
+                           CefRefPtr<CefFrame> frame,
+                           CefRefPtr<CefRequest> request,
+                           bool& allow_os_execution) override {
+    (void)browser;
+    (void)frame;
+    if (!request)
+      return;
+    std::string url = request->GetURL().ToString();
+    allow_os_execution = SwitchListHas("cl-cef-external-schemes",
+                                       url.substr(0, url.find(':')));
   }
 
   CefResourceRequestHandler::ReturnValue OnBeforeResourceLoad(
