@@ -1970,7 +1970,8 @@ class Client : public CefClient,
                public CefResourceRequestHandler,
                public CefDownloadHandler,
                public CefContextMenuHandler,
-               public CefFocusHandler {
+               public CefFocusHandler,
+               public CefPermissionHandler {
  public:
   explicit Client(int view_id)
       : view_id_(view_id),
@@ -1986,7 +1987,29 @@ class Client : public CefClient,
   CefRefPtr<CefKeyboardHandler> GetKeyboardHandler() override { return this; }
   CefRefPtr<CefCommandHandler> GetCommandHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override {
+    return this;
+  }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+
+  bool OnShowPermissionPrompt(
+      CefRefPtr<CefBrowser> browser,
+      uint64_t prompt_id,
+      const CefString& requesting_origin,
+      uint32_t requested_permissions,
+      CefRefPtr<CefPermissionPromptCallback> callback) override {
+    (void)browser;
+    (void)prompt_id;
+    if (requested_permissions != CEF_PERMISSION_TYPE_NOTIFICATIONS)
+      return false;
+    std::string origin = requesting_origin.ToString();
+    if (!origin.empty() && origin.back() == '/')
+      origin.pop_back();
+    callback->Continue(SwitchListHas("cl-cef-notification-origins", origin)
+                           ? CEF_PERMISSION_RESULT_ACCEPT
+                           : CEF_PERMISSION_RESULT_DENY);
+    return true;
+  }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
 
