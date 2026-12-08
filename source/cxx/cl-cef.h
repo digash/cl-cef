@@ -134,8 +134,10 @@ void cl_cef_add_app_icon_png(float scale_factor, const void* png, size_t size);
  * Empty leaves Chromium's default. Call before the first window. */
 void cl_cef_set_window_class(const char* name);
 
-int cl_cef_window_create(int width, int height, const char* title);
+int cl_cef_window_create(int width, int height, const char* title,
+                         const char* instance);
 void cl_cef_window_close(int id);
+void cl_cef_window_set_instance(int id, const char* instance);
 void cl_cef_window_set_title(int id, const char* title);
 char* cl_cef_window_get_title(int id);
 void cl_cef_window_fullscreen(int id, int on);

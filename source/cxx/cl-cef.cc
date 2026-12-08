@@ -394,6 +394,7 @@ struct WindowRecord {
   int width = 1600;
   int height = 1200;
   std::string title;
+  std::string instance;
   bool allow_close = false;
 };
 
@@ -1779,6 +1780,8 @@ BuiltIcon& BuiltAppIcon() {
   return built;
 }
 
+std::string g_naming_instance;
+
 void SetHostClass(Display* display, Window window) {
   std::string name;
   {
@@ -1789,7 +1792,8 @@ void SetHostClass(Display* display, Window window) {
     return;
   // Both fields are the desktop id. StartupWMClass is matched as given.
   XClassHint hint;
-  hint.res_name = const_cast<char*>(name.c_str());
+  hint.res_name = const_cast<char*>(
+      g_naming_instance.empty() ? name.c_str() : g_naming_instance.c_str());
   hint.res_class = const_cast<char*>(name.c_str());
   XSetClassHint(display, window, &hint);
 }
@@ -1811,9 +1815,12 @@ void SetHostIdentity(Display* display, Window window) {
 
 void UnmapNative(Display* display, Window window) { XUnmapWindow(display, window); }
 
-void NameNativeWindow(CefRefPtr<CefWindow> window) {
-  if (window)
-    ForEachAncestor(window->GetWindowHandle(), SetHostIdentity);
+void NameNativeWindow(CefRefPtr<CefWindow> window, const std::string& instance) {
+  if (!window)
+    return;
+  g_naming_instance = instance;
+  ForEachAncestor(window->GetWindowHandle(), SetHostIdentity);
+  g_naming_instance.clear();
 }
 
 void UnmapNativeWindow(CefRefPtr<CefWindow> window) {
@@ -1821,7 +1828,7 @@ void UnmapNativeWindow(CefRefPtr<CefWindow> window) {
     ForEachAncestor(window->GetWindowHandle(), UnmapNative);
 }
 
-void ApplyHostIdentity(CefRefPtr<CefWindow> window) {
+void ApplyHostIdentity(CefRefPtr<CefWindow> window, const std::string& instance) {
   if (!window)
     return;
   BuiltIcon& icon = BuiltAppIcon();
@@ -1829,7 +1836,7 @@ void ApplyHostIdentity(CefRefPtr<CefWindow> window) {
     window->SetWindowIcon(icon.image);
     window->SetWindowAppIcon(icon.image);
   }
-  NameNativeWindow(window);
+  NameNativeWindow(window, instance);
 }
 
 void ReleaseAppIcon() {
@@ -1839,9 +1846,11 @@ void ReleaseAppIcon() {
   icon.property.clear();
 }
 #else
-void NameNativeWindow(CefRefPtr<CefWindow> window) { (void)window; }
 void UnmapNativeWindow(CefRefPtr<CefWindow> window) { (void)window; }
-void ApplyHostIdentity(CefRefPtr<CefWindow> window) { (void)window; }
+void ApplyHostIdentity(CefRefPtr<CefWindow> window, const std::string& instance) {
+  (void)window;
+  (void)instance;
+}
 void ReleaseAppIcon() {}
 #endif
 
@@ -2822,18 +2831,19 @@ class WindowDelegate : public CefWindowDelegate {
     // Set the icon before the window is mapped. Chromium then installs its
     // product logo, so the host icon is applied again on later turns.
     PaintWindowBackground(window);
-    ApplyHostIdentity(window);
+    if (auto record = FindWindow(id_))
+      ApplyHostIdentity(window, record->instance);
     if (window)
       window->Show();
     int id = id_;
     CefPostTask(TID_UI, new ClosureTask([id]() {
                   if (auto record = FindWindow(id))
-                    ApplyHostIdentity(record->window);
+                    ApplyHostIdentity(record->window, record->instance);
                 }));
     CefPostDelayedTask(TID_UI,
                        new ClosureTask([id]() {
                          if (auto record = FindWindow(id))
-                           ApplyHostIdentity(record->window);
+                           ApplyHostIdentity(record->window, record->instance);
                        }),
                        300);
   }
@@ -3508,13 +3518,15 @@ void cl_cef_add_app_icon_png(float scale_factor, const void* png, size_t size) {
 
 void cl_cef_set_window_class(const char* name) { RememberWindowClass(name); }
 
-int cl_cef_window_create(int width, int height, const char* title) {
+int cl_cef_window_create(int width, int height, const char* title,
+                         const char* instance) {
   int id = AllocateId();
   auto record = std::make_shared<WindowRecord>();
   record->id = id;
   record->width = width > 0 ? width : 1600;
   record->height = height > 0 ? height : 1200;
   record->title = title ? title : "Nyxt";
+  record->instance = instance ? instance : "";
   {
     std::lock_guard<std::mutex> lock(g_mu);
     g_windows[id] = record;
@@ -3541,7 +3553,7 @@ int cl_cef_window_create(int width, int height, const char* title) {
       CefSize content = WindowContentSize(record->window, record->width, record->height);
       record->width = content.width;
       record->height = content.height;
-      ApplyHostIdentity(record->window);
+      ApplyHostIdentity(record->window, record->instance);
     }
   });
   if (!record->window) {
@@ -3571,6 +3583,16 @@ void cl_cef_window_close(int id) {
   });
   std::lock_guard<std::mutex> lock(g_mu);
   g_windows.erase(id);
+}
+
+void cl_cef_window_set_instance(int id, const char* instance) {
+  auto record = FindWindow(id);
+  CallUI([&]() {
+    if (record && record->window) {
+      record->instance = instance ? instance : "";
+      ApplyHostIdentity(record->window, record->instance);
+    }
+  });
 }
 
 void cl_cef_window_set_title(int id, const char* title) {
@@ -4010,7 +4032,7 @@ void PlaceContentView(const std::shared_ptr<WindowRecord>& window,
   else
     window->page_view_id = view->id;
   LayoutWindowViews(window);
-  ApplyHostIdentity(window->window);
+  ApplyHostIdentity(window->window, window->instance);
 #else
   EnsureContentRow(window);
   if (!window->content)
@@ -4049,7 +4071,7 @@ void PlaceContentView(const std::shared_ptr<WindowRecord>& window,
   window->content->Layout();
   window->window->Layout();
   ApplyViewDecorations(view);
-  ApplyHostIdentity(window->window);
+  ApplyHostIdentity(window->window, window->instance);
 #endif
 }
 
@@ -4072,7 +4094,7 @@ void PlaceView(const std::shared_ptr<WindowRecord>& window,
     window->page_view_id = view->id;
   }
   LayoutWindowViews(window);
-  ApplyHostIdentity(window->window);
+  ApplyHostIdentity(window->window, window->instance);
 #else
   // Remove + Add on a view that is already parented registers its widget
   // observer a second time. Chromium then aborts the UI thread.
@@ -4100,7 +4122,7 @@ void PlaceView(const std::shared_ptr<WindowRecord>& window,
   window->window->Layout();
   ApplyViewDecorations(view);
   // Adding a browser view is when Chrome paints the product logo again.
-  ApplyHostIdentity(window->window);
+  ApplyHostIdentity(window->window, window->instance);
 #endif
 }
 

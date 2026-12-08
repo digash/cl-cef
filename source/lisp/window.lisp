@@ -5,8 +5,20 @@
 
 (in-package :cef)
 
+(export-always '*wm-instance*)
+(defvar *wm-instance* nil
+  "The WM_CLASS instance name of windows created while this is bound, or NIL
+for the class `set-window-class' sets.  The class is kept, so the desktop
+still matches the application, and a window manager can tell this window apart.")
+
 (define-class window (remote-object)
-  ((title
+  ((wm-instance
+    *wm-instance*
+    :export t
+    :accessor t
+    :type (or null string)
+    :documentation "WM_CLASS instance name of this window, or NIL.")
+   (title
     "Nyxt"
     :export t
     :accessor t
@@ -56,7 +68,8 @@ this before the first window."
                                (length bytes)))))
 
 (defmethod initialize-instance :after ((window window) &key)
-  (let ((id (cl-cef-window-create (width window) (height window) (title window))))
+  (let ((id (cl-cef-window-create (width window) (height window) (title window)
+                                  (or (wm-instance window) ""))))
     (unless (plusp id)
       (error "CEF failed to create a window."))
     (setf (slot-value window 'native-id) id)
@@ -67,6 +80,10 @@ this before the first window."
   (cl-cef-window-close (id window))
   (forget-object window)
   (setf (views window) nil))
+
+(defmethod (setf wm-instance) :after (instance (window window))
+  "Apply the new instance to the native window and subsequent class hints."
+  (cl-cef-window-set-instance (id window) (or instance "")))
 
 (export-always 'get-title)
 (defmethod get-title ((window window))

@@ -129,10 +129,15 @@
 (defcef "cl_cef_window_create" :int
   (width :int)
   (height :int)
-  (title :string))
+  (title :string)
+  (instance :string))
 
 (defcef "cl_cef_window_close" :void
   (id :int))
+
+(defcef "cl_cef_window_set_instance" :void
+  (id :int)
+  (instance :string))
 
 (defcef "cl_cef_window_set_title" :void
   (id :int)
