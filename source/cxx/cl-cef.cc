@@ -4608,7 +4608,7 @@ void cl_cef_view_go_back(int id) {
   auto record = FindView(id);
   CallUI([&]() {
     if (record && record->browser && record->browser->CanGoBack())
-      record->browser->GoBack();
+      record->browser->GetMainFrame()->ExecuteJavaScript("history.back()", "", 0);
   });
 }
 
@@ -4616,7 +4616,7 @@ void cl_cef_view_go_forward(int id) {
   auto record = FindView(id);
   CallUI([&]() {
     if (record && record->browser && record->browser->CanGoForward())
-      record->browser->GoForward();
+      record->browser->GetMainFrame()->ExecuteJavaScript("history.forward()", "", 0);
   });
 }
 
