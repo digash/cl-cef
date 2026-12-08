@@ -1141,12 +1141,21 @@ text, so those options are refused and the filter is dropped."
     :documentation "Bumped on each match so a filter is tested once.")
    (parsed-lines
     (make-hash-table :test 'equal)
-    :documentation "Filter lines that parsed, including modifiers that do not block."))
+    :documentation "Filter lines that parsed, including modifiers that do not block.")
+   (document-list-exceptions
+    nil
+    :type list
+    :documentation "Exact document URLs and the default list filenames to omit for each.")
+   (document-blockers
+    nil
+    :documentation "Immutable lookup of document URLs to alternate default-list engines."))
   (:export-class-name-p t)
   (:documentation "Engine for uBlock Origin and Adblock Plus filter lists.
 `load-filters' reads lists. `blocked-p' answers a request. `enable' installs
 the engine on CEF's network path, and `default-block' loads uBlock Origin's
-default lists."))
+default lists. The :DOCUMENT-LIST-EXCEPTIONS initarg takes entries of the form
+(URL OMITTED-LIST ...). Queries and fragments do not affect the match. An
+exception uses only the default lists it retains, not manually loaded rules."))
 
 (defun network-match-p (mask)
   (plusp (logand mask +network-mask+)))
@@ -1494,12 +1503,23 @@ The C bridge reads the lengths as bytes. Empty when there is nothing to rewrite.
             (format stream "~d~%" (length (babel:string-to-octets to :encoding :utf-8)))
             (write-string to stream))))))
 
+(defun adblock-document-key (url)
+  "Return URL without its query or fragment, or NIL for an unknown document."
+  (let ((end (and url (position-if (lambda (character) (find character "?#")) url))))
+    (if end (subseq url 0 end) url)))
+
+(defun adblocker-for-document (adblocker url)
+  "Return the compiled default-list exception for URL, else ADBLOCKER."
+  (let ((blockers (document-blockers adblocker)))
+    (if blockers (gethash (adblock-document-key url) blockers adblocker) adblocker)))
+
 (export-always 'response-replacements)
 (defmethod response-replacements ((adblocker adblocker) url &key (document-url url) (type :other))
   "Alist of literal body substitutions for URL.
 Each entry is (NEEDLE . REPLACEMENT). The request is still loaded. Empty when
 the body should pass through unchanged."
-  (let ((type (if (keywordp type) type (canonicalize-type type))))
+  (let ((adblocker (adblocker-for-document adblocker (or document-url url)))
+        (type (if (keywordp type) type (canonicalize-type type))))
     (bt:with-recursive-lock-held ((update-lock adblocker))
       (collect-replacements adblocker url document-url type))))
 
@@ -1508,21 +1528,24 @@ the body should pass through unchanged."
   "Whether ADBLOCKER blocks URL for the page DOCUMENT-URL.
 TYPE is a keyword such as :script, :image, :document, :subdocument, or
 :xmlhttprequest. A request is first-party when DOCUMENT-URL is omitted."
-  (bt:with-recursive-lock-held ((update-lock adblocker))
-    (decide-blocked-p adblocker url document-url type)))
+  (let ((adblocker (adblocker-for-document adblocker (or document-url url))))
+    (bt:with-recursive-lock-held ((update-lock adblocker))
+      (decide-blocked-p adblocker url document-url type))))
 
 (export-always 'cosmetic-css)
 (defmethod cosmetic-css ((adblocker adblocker) url)
   "Stylesheet that hides elements on the page URL. Empty when there is nothing to hide."
-  (bt:with-recursive-lock-held ((update-lock adblocker))
-    (car (build-cosmetic adblocker url))))
+  (let ((adblocker (adblocker-for-document adblocker url)))
+    (bt:with-recursive-lock-held ((update-lock adblocker))
+      (car (build-cosmetic adblocker url)))))
 
 (export-always 'cosmetic-script)
 (defmethod cosmetic-script ((adblocker adblocker) url)
   "Page script for procedural filters, HTML filters, and scriptlets on URL.
 Empty when the page needs none."
-  (bt:with-recursive-lock-held ((update-lock adblocker))
-    (cdr (build-cosmetic adblocker url))))
+  (let ((adblocker (adblocker-for-document adblocker url)))
+    (bt:with-recursive-lock-held ((update-lock adblocker))
+      (cdr (build-cosmetic adblocker url)))))
 
 (defun cosmetic-payload (adblocker url)
   "Stylesheet and page script joined for the renderer.
@@ -1636,15 +1659,46 @@ download then fails with `X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY'."
                (warn "cl-cef adblocker could not load ~a (~a)." name condition)
                nil)))))))
 
+(defun default-lists-excluding (omit texts)
+  "Build an alternate blocker from TEXTS, or return NIL if a retained list is missing."
+  (let ((retained (loop for (name) in *default-filter-lists*
+                        unless (member name omit :test #'equal)
+                          collect (cdr (assoc name texts :test #'equal)))))
+    (when (and retained (every #'identity retained))
+      (load-filters (make-instance 'adblocker) retained))))
+
+(defun compile-document-blockers (exceptions texts)
+  "Compile EXCEPTIONS from the loaded default list TEXTS, sharing identical engines."
+  (let ((by-document (make-hash-table :test #'equal))
+        (by-omissions (make-hash-table :test #'equal)))
+    (dolist (entry exceptions)
+      (destructuring-bind (url &rest omit) entry
+        (let ((key (adblock-document-key url))
+              (omissions (sort (copy-list omit) #'string<)))
+          (multiple-value-bind (blocker present) (gethash omissions by-omissions)
+            (unless present
+              (setf blocker (and omit (default-lists-excluding omissions texts))
+                    (gethash omissions by-omissions) blocker))
+            (if blocker
+                (setf (gethash key by-document) blocker)
+                (remhash key by-document))))))
+    by-document))
+
 (export-always 'load-default-lists)
 (defmethod load-default-lists ((adblocker adblocker))
-  "Download uBlock Origin's default lists, or read a copy newer than four days.
-A download failure falls back to the cached copy of that list."
-  (dolist (entry *default-filter-lists*)
-    (destructuring-bind (name url) entry
-      (let ((text (ensure-list-text name url)))
-        (when (and text (plusp (length text)))
-          (load-filters adblocker text)))))
+  "Load uBlock Origin's default lists, preferring a cache newer than four days.
+A download failure falls back to the cached list. Document exceptions reuse
+these same lists and fall back to the main blocker if a retained list is missing."
+  (let ((exceptions (document-list-exceptions adblocker))
+        (texts nil))
+    (dolist (entry *default-filter-lists*)
+      (destructuring-bind (name url) entry
+        (let ((text (ensure-list-text name url)))
+          (when (and text (plusp (length text)))
+            (load-filters adblocker text)
+            (when exceptions (push (cons name text) texts))))))
+    (setf (document-blockers adblocker)
+          (when exceptions (compile-document-blockers exceptions texts))))
   adblocker)
 
 (defun adblock-decider (adblocker)
@@ -1654,7 +1708,7 @@ A download failure falls back to the cached copy of that list."
           (values t "" "")
           (values nil
                   (if (member type '(:document :subdocument))
-                      (cosmetic-payload adblocker url)
+                      (cosmetic-payload (adblocker-for-document adblocker (or document-url url)) url)
                       "")
                   (encode-replacements
                    (response-replacements adblocker url
