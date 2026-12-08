@@ -2603,9 +2603,9 @@ class Client : public CefClient,
                           CefRefPtr<CefResponse> response,
                           CefString& new_url) override {
     (void)browser;
-    (void)request;
     (void)response;
-    if (!frame || !frame->IsMain())
+    if (!frame || !frame->IsMain() || !request ||
+        request->GetResourceType() != RT_MAIN_FRAME)
       return;
     Emit(view_id_,
          "{\"event\":\"did-redirect-navigation\",\"url\":" + JsonString(new_url.ToString()) + "}");
