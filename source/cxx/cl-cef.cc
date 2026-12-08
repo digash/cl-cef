@@ -48,6 +48,7 @@
 #include <queue>
 #include <string>
 #include <string_view>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1967,6 +1968,13 @@ bool SwitchListHas(const char* name, const std::string& item) {
   return !item.empty() && list.find("," + item + ",") != std::string::npos;
 }
 
+std::string OriginWithoutSlash(const CefString& origin) {
+  std::string text = origin.ToString();
+  if (!text.empty() && text.back() == '/')
+    text.pop_back();
+  return text;
+}
+
 class Client : public CefClient,
                public CefLifeSpanHandler,
                public CefLoadHandler,
@@ -2007,14 +2015,33 @@ class Client : public CefClient,
       CefRefPtr<CefPermissionPromptCallback> callback) override {
     (void)browser;
     (void)prompt_id;
-    if (requested_permissions != CEF_PERMISSION_TYPE_NOTIFICATIONS)
+    const uint32_t capture = CEF_PERMISSION_TYPE_MIC_STREAM | CEF_PERMISSION_TYPE_CAMERA_STREAM;
+    const char* list = nullptr;
+    if (requested_permissions == CEF_PERMISSION_TYPE_NOTIFICATIONS)
+      list = "cl-cef-notification-origins";
+    else if (requested_permissions && !(requested_permissions & ~capture))
+      list = "cl-cef-media-origins";
+    if (!list)
       return false;
-    std::string origin = requesting_origin.ToString();
-    if (!origin.empty() && origin.back() == '/')
-      origin.pop_back();
-    callback->Continue(SwitchListHas("cl-cef-notification-origins", origin)
+    callback->Continue(SwitchListHas(list, OriginWithoutSlash(requesting_origin))
                            ? CEF_PERMISSION_RESULT_ACCEPT
                            : CEF_PERMISSION_RESULT_DENY);
+    return true;
+  }
+
+  bool OnRequestMediaAccessPermission(
+      CefRefPtr<CefBrowser> browser,
+      CefRefPtr<CefFrame> frame,
+      const CefString& requesting_origin,
+      uint32_t requested_permissions,
+      CefRefPtr<CefMediaAccessCallback> callback) override {
+    (void)browser;
+    (void)frame;
+    if (SwitchListHas("cl-cef-media-origins", OriginWithoutSlash(requesting_origin)))
+      callback->Continue(requested_permissions & (CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE |
+                                                  CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE));
+    else
+      callback->Cancel();
     return true;
   }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
@@ -2926,6 +2953,26 @@ class BrowserApp : public CefApp, public CefBrowserProcessHandler {
   }
 
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
+
+  void OnContextInitialized() override {
+    CefRefPtr<CefRequestContext> context = CefRequestContext::GetGlobalContext();
+    if (!context)
+      return;
+    const std::pair<const char*, std::vector<cef_content_setting_types_t>> lists[] = {
+        {"cl-cef-notification-origins", {CEF_CONTENT_SETTING_TYPE_NOTIFICATIONS}},
+        {"cl-cef-media-origins",
+         {CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_MIC, CEF_CONTENT_SETTING_TYPE_MEDIASTREAM_CAMERA}}};
+    for (const auto& list : lists) {
+      std::stringstream origins(
+          CefCommandLine::GetGlobalCommandLine()->GetSwitchValue(list.first).ToString());
+      std::string origin;
+      while (std::getline(origins, origin, ','))
+        if (!origin.empty())
+          for (cef_content_setting_types_t type : list.second)
+            context->SetContentSetting(origin + "/", origin + "/", type,
+                                       CEF_CONTENT_SETTING_VALUE_ALLOW);
+    }
+  }
 
   // The browser command line disables the crash handler. Child processes are
   // launched with it turned back on, and that handler is meant to outlive the
