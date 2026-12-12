@@ -213,6 +213,13 @@ void cl_cef_view_send_vertical_arrow(int id, int down);
 void cl_cef_view_edit_or_arrow(int id, const char* script, int down);
 
 /*
+ * Copy SIZE bytes into shared memory and send them to the page on channel NAME.
+ * The renderer calls window.clCefBytes(name, arrayBuffer). Returns 1 when the
+ * message was sent. NAME is a short ASCII channel, not a URL.
+ */
+int cl_cef_view_post_bytes(int id, const char* name, const void* bytes, size_t size);
+
+/*
  * Evaluate CODE and return a malloc'd JSON encoding of the result.
  * *SUCCESS is 1 when evaluation succeeded. Must not be called on the UI thread.
  * Caller frees the string with cl_cef_string_free.

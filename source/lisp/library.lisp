@@ -361,6 +361,12 @@
   (id :int)
   (code :string))
 
+(defcef "cl_cef_view_post_bytes" :int
+  (id :int)
+  (name :string)
+  (bytes :pointer)
+  (size :unsigned-long))
+
 (defcef "cl_cef_view_execute_javascript_sync" :pointer
   (id :int)
   (code :string)

@@ -11,12 +11,15 @@
 #include "schemes.hh"
 
 #include "include/cef_app.h"
+#include "include/cef_process_message.h"
 #include "include/cef_render_process_handler.h"
+#include "include/cef_shared_memory_region.h"
 #include "include/cef_v8.h"
 #include "include/wrapper/cef_message_router.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #if defined(__linux__)
 #include <csignal>
@@ -106,6 +109,35 @@ const char kInputScript[] = R"JS(
 })();
 )JS";
 
+bool DeliverSharedBytes(CefRefPtr<CefFrame> frame, CefRefPtr<CefProcessMessage> message) {
+  const std::string prefix = "cl-cef-bytes:";
+  std::string name = message->GetName().ToString();
+  if (name.compare(0, prefix.size(), prefix) != 0)
+    return false;
+  /* The mapping dies when this callback returns. Copy into an ArrayBuffer the
+   * page can keep. CreateArrayBuffer (no copy) is null when the V8 sandbox is on. */
+  CefRefPtr<CefSharedMemoryRegion> region = message->GetSharedMemoryRegion();
+  if (!region || !region->IsValid() || !region->Memory() || !frame)
+    return true;
+  CefRefPtr<CefV8Context> context = frame->GetV8Context();
+  if (!context || !context->Enter())
+    return true;
+  CefRefPtr<CefV8Value> global = context->GetGlobal();
+  CefRefPtr<CefV8Value> receiver = global ? global->GetValue("clCefBytes") : nullptr;
+  if (receiver && receiver->IsFunction()) {
+    CefRefPtr<CefV8Value> bytes =
+        CefV8Value::CreateArrayBufferWithCopy(region->Memory(), region->Size());
+    if (bytes) {
+      CefV8ValueList args;
+      args.push_back(CefV8Value::CreateString(name.substr(prefix.size())));
+      args.push_back(bytes);
+      receiver->ExecuteFunctionWithContext(context, global, args);
+    }
+  }
+  context->Exit();
+  return true;
+}
+
 class HelperApp : public CefApp, public CefRenderProcessHandler {
  public:
   void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
@@ -152,6 +184,8 @@ class HelperApp : public CefApp, public CefRenderProcessHandler {
       }
       return true;
     }
+    if (DeliverSharedBytes(frame, message))
+      return true;
     return router_ && router_->OnProcessMessageReceived(browser, frame, source_process, message);
   }
 

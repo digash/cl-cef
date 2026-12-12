@@ -25,6 +25,7 @@
 #include "include/views/cef_browser_view_delegate.h"
 #include "include/views/cef_window.h"
 #include "include/views/cef_window_delegate.h"
+#include "include/cef_shared_process_message_builder.h"
 #include "include/wrapper/cef_helpers.h"
 #include "include/wrapper/cef_message_router.h"
 
@@ -4875,6 +4876,34 @@ void cl_cef_view_insert_text(int id, const char* text) {
       if (browser && browser->GetFocusedFrame())
         browser->GetFocusedFrame()->ExecuteJavaScript(script, "", 0);
     });
+  });
+}
+
+int cl_cef_view_post_bytes(int id, const char* name, const void* bytes, size_t size) {
+  if (!name || !name[0] || !bytes || size == 0)
+    return 0;
+  auto record = FindView(id);
+  if (!record)
+    return 0;
+  std::string channel(name);
+  auto payload = std::make_shared<std::vector<uint8_t>>(
+      static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + size);
+  return CallUI([record, channel, payload]() {
+    if (!record->browser)
+      return 0;
+    CefRefPtr<CefFrame> frame = record->browser->GetMainFrame();
+    if (!frame)
+      return 0;
+    CefRefPtr<CefSharedProcessMessageBuilder> builder =
+        CefSharedProcessMessageBuilder::Create("cl-cef-bytes:" + channel, payload->size());
+    if (!builder || !builder->IsValid() || !builder->Memory())
+      return 0;
+    std::memcpy(builder->Memory(), payload->data(), payload->size());
+    CefRefPtr<CefProcessMessage> message = builder->Build();
+    if (!message)
+      return 0;
+    frame->SendProcessMessage(PID_RENDERER, message);
+    return 1;
   });
 }
 

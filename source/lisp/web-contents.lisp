@@ -106,6 +106,25 @@
 (defmethod insert-text ((web-contents web-contents) text)
   (cl-cef-view-insert-text (id web-contents) text))
 
+(export-always 'post-bytes)
+(defmethod post-bytes ((web-contents web-contents) name octets &key (start 0) end)
+  "Send OCTETS to the page on channel NAME.
+START and END bound the slice. The page function `window.clCefBytes' receives
+NAME and an ArrayBuffer. Return T when the renderer was sent the bytes.
+Return NIL when this build of libcl-cef has no `cl_cef_view_post_bytes'."
+  (let ((end (or end (length octets))))
+    (when (and *library-loaded-p*
+               (cffi:foreign-symbol-pointer "cl_cef_view_post_bytes")
+               (stringp name)
+               (plusp (length name))
+               octets
+               (<= 0 start end (length octets)))
+      (cffi:with-pointer-to-vector-data (pointer octets)
+        (plusp (cl-cef-view-post-bytes (id web-contents)
+                                       name
+                                       (cffi:inc-pointer pointer start)
+                                       (- end start)))))))
+
 (export-always 'execute-javascript)
 (defmethod execute-javascript ((web-contents web-contents) code &key user-gesture)
   "Evaluate CODE without waiting for the result. USER-GESTURE is ignored."
